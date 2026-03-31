@@ -1,0 +1,247 @@
+import os
+import numpy as np
+import pandas as pd
+import torch
+import matplotlib.pyplot as plt
+from sklearn.metrics.pairwise import cosine_similarity
+from copy import deepcopy
+
+# ==============================
+# Paths
+# ==============================
+
+BASE_DIR = "/home/samuelajulo/SENBio/ML/amr_jepa"
+STATE_PATH = os.path.join(BASE_DIR, "features/population_states.parquet")
+MODEL_PATH = os.path.join(BASE_DIR, "models/minimal_jepa.pt")
+OUT_DIR = os.path.join(BASE_DIR, "regime_analysis")
+
+os.makedirs(OUT_DIR, exist_ok=True)
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+# ==============================
+# Load states
+# ==============================
+
+print("[1] Loading population states...")
+states = pd.read_parquet(STATE_PATH)
+
+feature_cols = [c for c in states.columns if c not in ["Year", "Source"]]
+
+# 🔴 FORCE NUMERIC
+states[feature_cols] = states[feature_cols].apply(pd.to_numeric, errors="coerce")
+states[feature_cols] = states[feature_cols].astype(np.float32)
+
+feature_dim = len(feature_cols)
+print("Feature dimension:", feature_dim)
+
+# ==============================
+# Load trained JEPA model
+# ==============================
+
+class MinimalJEPA(torch.nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(dim, 512),
+            torch.nn.ReLU(),
+            torch.nn.Linear(512, dim),
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+model = MinimalJEPA(feature_dim).to(DEVICE)
+model.load_state_dict(torch.load(MODEL_PATH, map_location=DEVICE))
+model.eval()
+
+# =========================================================
+# 1️⃣ Pre-2016 Priming
+# =========================================================
+
+print("\n[2] Q1: Testing pre-2016 priming...")
+
+new_clade_year = 2016
+
+human_post = states[
+    (states["Source"]=="Human") & 
+    (states["Year"]>=new_clade_year)
+]
+
+human_center = human_post[feature_cols].mean().values.reshape(1,-1)
+
+chicken_pre = states[
+    (states["Source"]=="Chicken") & 
+    (states["Year"]<new_clade_year)
+]
+
+distances = []
+years = []
+
+for _, row in chicken_pre.iterrows():
+    vec = row[feature_cols].values.astype(np.float32).reshape(1,-1)
+    dist = 1 - cosine_similarity(vec, human_center)[0][0]
+    distances.append(dist)
+    years.append(row["Year"])
+
+plt.figure()
+plt.plot(years, distances, marker="o")
+plt.axvline(new_clade_year, linestyle="--")
+plt.title("Q1: Chicken distance to post-2015 Human manifold")
+plt.ylabel("1 − Cosine similarity")
+plt.savefig(os.path.join(OUT_DIR, "Q1_priming_test.png"))
+plt.close()
+
+# =========================================================
+# 2️⃣ Regime Shift Test
+# =========================================================
+
+print("\n[3] Q2: Testing regime shift in operator...")
+
+def build_transitions(df, start, end):
+    trans = []
+    for src in df["Source"].unique():
+        s = df[df["Source"]==src].sort_values("Year")
+        for i in range(len(s)-1):
+            y0 = s.iloc[i]["Year"]
+            y1 = s.iloc[i+1]["Year"]
+            if start <= y0 < end and y1 <= end:
+                x = s.iloc[i][feature_cols].values.astype(np.float32)
+                y = s.iloc[i+1][feature_cols].values.astype(np.float32)
+                trans.append((x,y))
+    return trans
+
+pre_trans = build_transitions(states, 1990, 2015)
+post_trans = build_transitions(states, 2016, 2025)
+
+def compute_operator_error(trans):
+    errors = []
+    for x,y in trans:
+        x_t = torch.tensor(x, dtype=torch.float32).to(DEVICE)
+        y_pred = model(x_t).detach().cpu().numpy()
+        errors.append(np.mean((y_pred - y)**2))
+    return np.mean(errors)
+
+pre_err = compute_operator_error(pre_trans)
+post_err = compute_operator_error(post_trans)
+
+pd.DataFrame({
+    "Pre2015_error":[pre_err],
+    "Post2015_error":[post_err]
+}).to_csv(os.path.join(OUT_DIR,"Q2_operator_shift.csv"), index=False)
+
+print("Pre2015 error:", pre_err)
+print("Post2015 error:", post_err)
+
+# =========================================================
+# 3️⃣ Attractor Test
+# =========================================================
+
+print("\n[4] Q3: Testing attractor behavior...")
+
+start_state = states[
+    (states["Source"]=="Chicken") &
+    (states["Year"]==2010)
+]
+
+if len(start_state)>0:
+
+    current = torch.tensor(
+        start_state[feature_cols].values.astype(np.float32)[0],
+        dtype=torch.float32
+    ).unsqueeze(0).to(DEVICE)
+
+    trajectory = []
+
+    for _ in range(10):
+        current = model(current)
+        trajectory.append(current.detach().cpu().numpy()[0])
+
+    trajectory = np.array(trajectory)
+
+    human_center_vec = human_center.reshape(1,-1)
+
+    attractor_dist = [
+        1 - cosine_similarity(
+            t.reshape(1,-1),
+            human_center_vec
+        )[0][0]
+        for t in trajectory
+    ]
+
+    plt.figure()
+    plt.plot(range(1,len(attractor_dist)+1), attractor_dist)
+    plt.title("Q3: Chicken 2010 roll-forward distance to Human")
+    plt.savefig(os.path.join(OUT_DIR,"Q3_attractor_test.png"))
+    plt.close()
+
+# =========================================================
+# 4️⃣ Host Manifold Convergence
+# =========================================================
+
+print("\n[5] Q4: Measuring host manifold convergence...")
+
+years = sorted(states["Year"].unique())
+dist_series = []
+
+for y in years:
+    h = states[(states["Source"]=="Human") & (states["Year"]==y)]
+    c = states[(states["Source"]=="Chicken") & (states["Year"]==y)]
+    if len(h)>0 and len(c)>0:
+        d = 1 - cosine_similarity(
+            h[feature_cols].values.astype(np.float32),
+            c[feature_cols].values.astype(np.float32)
+        )[0][0]
+        dist_series.append((y,d))
+
+df_dist = pd.DataFrame(dist_series, columns=["Year","Distance"])
+df_dist.to_csv(os.path.join(OUT_DIR,"Q4_host_distance.csv"), index=False)
+
+plt.figure()
+plt.plot(df_dist["Year"], df_dist["Distance"], marker="o")
+plt.axvline(new_clade_year, linestyle="--")
+plt.title("Q4: Chicken–Human manifold distance")
+plt.savefig(os.path.join(OUT_DIR,"Q4_host_distance.png"))
+plt.close()
+
+# =========================================================
+# 5️⃣ Feature Block Ablation
+# =========================================================
+
+print("\n[6] Q5: Feature block ablation...")
+
+blocks = {
+    "AMR": [c for c in feature_cols if "gyrA" in c or "bla" in c or "qnr" in c],
+    "Non_AMR": [c for c in feature_cols if not ("gyrA" in c or "bla" in c or "qnr" in c)]
+}
+
+results = []
+
+chicken_latest = states[
+    (states["Source"]=="Chicken") &
+    (states["Year"]==2025)
+]
+
+if len(chicken_latest)>0:
+
+    base = chicken_latest[feature_cols].values.astype(np.float32)
+    base_dist = 1 - cosine_similarity(base, human_center)[0][0]
+
+    for block_name, cols in blocks.items():
+        perturbed = deepcopy(base)
+
+        for col in cols:
+            idx = feature_cols.index(col)
+            perturbed[0,idx] = 0
+
+        new_dist = 1 - cosine_similarity(perturbed, human_center)[0][0]
+        delta = base_dist - new_dist
+
+        results.append((block_name, delta))
+
+pd.DataFrame(
+    results,
+    columns=["Block","Delta_Human_Convergence"]
+).to_csv(os.path.join(OUT_DIR,"Q5_ablation.csv"), index=False)
+
+print("\n=== Regime analysis complete ===")

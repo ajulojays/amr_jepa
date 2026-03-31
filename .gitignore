@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.so
+
+# Environments
+env/
+venv/
+amr_jepa_env/
+*.conda
+*.env
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data files
+*.parquet
+*.npy
+*.csv
+*.tsv
+*.xlsx
+*.Rtab
+*.fasta
+*.fastq
+*.bam
+*.sam
+
+# Output directories
+results/
+output/
+plots/
+figures/
+within_clade_analysis/
+gene_enrichment/
+
+# System files
+.DS_Store
+Thumbs.db
